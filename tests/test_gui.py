@@ -61,6 +61,30 @@ class CanvasTests(unittest.TestCase):
             p.stop()
         self.temp.cleanup()
 
+    def test_warp_system_ping_fills_failed_card_in_both_views(self):
+        app = self.app
+        app.wifi = {"state": "Up", "ip": "192.0.2.1"}
+        app.eth = {"state": "Up", "ip": "198.51.100.1"}
+        app.warp = {"state": "Up"}
+        app.warp_enabled = False
+        with (patch.object(app, "scan_adapters"),
+              patch.object(app.wake, "wait", side_effect=lambda _: setattr(app, "running", False)),
+              patch("gui.measure_both_pings", return_value=(None, 23.0)),
+              patch("gui.measure_system_ping", return_value=34.0) as system_ping):
+            app.monitor_worker()
+
+        system_ping.assert_called_once_with()
+        self.assertIsNone(app.wifi_hist[-1])
+        self.assertEqual(app.lan_hist[-1], 23.0)
+        app.running = True
+        for compact in (False, True):
+            app.set_display_preference("compact", compact)
+            app.refresh_ui(schedule=False)
+            self.assertEqual(app.cv.itemcget(app.ids["wifi_big"], "text"), "34")
+            self.assertEqual(app.cv.itemcget(app.ids["wifi_tag"], "text"), "● SYSTEM")
+            self.assertEqual(app.cv.itemcget(app.ids["lan_big"], "text"), "23")
+            self.assertEqual(app.cv.itemcget(app.ids["lan_tag"], "text"), "● LIVE")
+
     def test_tour_all_steps_body_fits_and_buttons_are_on_top(self):
         app = self.app
         app.show_guide()
@@ -290,9 +314,10 @@ class CanvasTests(unittest.TestCase):
             app.set_display_preference("compact_topmost", False)
             attributes.assert_called_with("-topmost", False)
 
-    def test_half_height_compact_keeps_content_inside_window(self):
+    def test_compact_keeps_content_inside_window(self):
         app = self.app
-        self.assertEqual(gui.COMPACT_H, 180)
+        gib = 1024 ** 3
+        app.performance = gui.PerformanceSnapshot(100, (1024 * gib, 2048 * gib), 96 * gib)
         for language in ("id", "en"):
             for topmost in (False, True):
                 app.set_display_preference("language", language)
@@ -303,6 +328,8 @@ class CanvasTests(unittest.TestCase):
                 app.bandwidth = {"wifi": (999_900_000_000, 999_900_000_000),
                                  "lan": (999_900_000_000, 999_900_000_000)}
                 app.refresh_ui(schedule=False)
+                for key, label in (("cpu", "100%"), ("ram", "1024.0 / 2048.0 GiB"), ("vram", "96.0 GiB")):
+                    self.assertEqual(app.cv.itemcget(app.ids[key], "text"), label)
                 for key in ("wifi", "lan"):
                     self.assertLess(app.cv.bbox(app.ids[f"{key}_unit"])[2],
                                     app.cv.bbox(app.ids[f"{key}_ip"])[0])
@@ -312,6 +339,122 @@ class CanvasTests(unittest.TestCase):
                         self.assertGreaterEqual(bounds[1], -1)
                         self.assertLessEqual(bounds[3], round(gui.COMPACT_H * app.S) + 1)
                         self.assertLessEqual(bounds[2], round(gui.COMPACT_W * app.S) + 1)
+
+    def test_compact_performance_distinguishes_unavailable_values_from_zero(self):
+        app = self.app
+        app.set_display_preference("compact", True)
+        self.assertEqual(app.cv.itemcget(app.ids["vram"], "text"), "—")
+
+        app.performance = gui.PerformanceSnapshot(cpu_percent=0, gpu_dedicated_bytes=0)
+        app.refresh_ui(schedule=False)
+        self.assertEqual(app.cv.itemcget(app.ids["cpu"], "text"), "0%")
+        self.assertEqual(app.cv.itemcget(app.ids["ram"], "text"), "—")
+        self.assertEqual(app.cv.itemcget(app.ids["vram"], "text"), "0.0 GiB")
+
+    def test_refresh_ui_schedules_next_tick_even_on_glitch(self):
+        app = self.app
+        with patch.object(app, "_do_refresh_ui", side_effect=RuntimeError("glitch")):
+            with patch.object(app.root, "after") as mock_after:
+                app.refresh_ui(schedule=True)
+                mock_after.assert_called_once_with(250, app.refresh_ui)
+
+    def test_draw_graph_handles_concurrent_history_safely(self):
+        app = self.app
+        # Populate history
+        for i in range(60):
+            app.wifi_hist.append(float(i))
+            app.lan_hist.append(float(i * 2))
+        # Verify draw_graph runs without error and acquires hist_lock
+        app.draw_graph()
+        self.assertTrue(hasattr(app, "hist_lock"))
+
+    def test_compact_context_menu_creation_and_contents(self):
+        app = self.app
+        app.set_display_preference("compact", True)
+        app.wifi = {"alias": "Wi-Fi", "index": 1, "enabled": True, "state": "Up", "ip": "192.168.1.100", "metric": 10}
+        app.eth = {"alias": "Ethernet", "index": 2, "enabled": True, "state": "Up", "ip": "192.168.2.100", "metric": 50}
+        app.tun.is_running = True
+        app.autostart_on = True
+
+        menu = app.create_context_menu()
+        self.assertIsNotNone(menu)
+        labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1)
+                  if menu.type(i) not in ("separator",)]
+
+        # Check key items are present
+        self.assertTrue(any("TUN Mode: AKTIF" in l for l in labels))
+        self.assertTrue(any("Proxy: OFF" in l for l in labels))
+        self.assertTrue(any("Preset Metric" in l for l in labels))
+        self.assertTrue(any("Adapter Jaringan" in l for l in labels))
+        self.assertTrue(any("Autostart" in l for l in labels))
+        self.assertTrue(any("Edit Rules" in l for l in labels))
+        self.assertTrue(any("Steam" in l for l in labels))
+        self.assertTrue(any("Refresh" in l for l in labels))
+        self.assertTrue(any("Mode Lengkap" in l for l in labels))
+        self.assertTrue(any("Selalu di Atas" in l for l in labels))
+        self.assertTrue(any("Tema:" in l for l in labels))
+        self.assertTrue(any("Language:" in l or "Bahasa:" in l for l in labels))
+        self.assertTrue(any("Panduan" in l for l in labels))
+        self.assertTrue(any("Tray" in l for l in labels))
+        self.assertTrue(any("Keluar" in l for l in labels))
+
+    def test_compact_context_menu_english_translations(self):
+        app = self.app
+        app.set_display_preference("language", "en")
+        app.set_display_preference("compact", True)
+        menu = app.create_context_menu()
+        labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1)
+                  if menu.type(i) not in ("separator",)]
+
+        self.assertTrue(any("TUN Mode: OFF" in l for l in labels))
+        self.assertTrue(any("Metric Preset" in l for l in labels))
+        self.assertTrue(any("Network Adapters" in l for l in labels))
+        self.assertTrue(any("Full Mode" in l for l in labels))
+        self.assertTrue(any("Always on Top" in l for l in labels))
+        self.assertTrue(any("Quit" in l for l in labels))
+
+    def test_show_context_menu_only_in_compact_and_not_in_tour(self):
+        app = self.app
+        mock_menu = Mock()
+        with patch.object(app, "create_context_menu", return_value=mock_menu):
+            # 1. Full mode -> should NOT show
+            app.set_display_preference("compact", False)
+            app.show_context_menu()
+            mock_menu.tk_popup.assert_not_called()
+
+            # 2. Compact mode -> should show
+            app.set_display_preference("compact", True)
+            app.show_context_menu()
+            mock_menu.tk_popup.assert_called_once()
+
+            # 3. During tour -> should NOT show
+            mock_menu.reset_mock()
+            app.tour_step = 1
+            app._last_context_menu_time = 0
+            app.show_context_menu()
+            mock_menu.tk_popup.assert_not_called()
+
+    def test_compact_context_menu_actions_run_safely(self):
+        app = self.app
+        app.set_display_preference("compact", True)
+        # Test toggling compact topmost
+        initial_pin = app.compact_topmost
+        app.set_display_preference("compact_topmost", not initial_pin)
+        self.assertEqual(app.compact_topmost, not initial_pin)
+
+        # Test nav_action from compact mode without crash (flash_nav guard)
+        with patch("gui.subprocess.Popen"), patch("gui.os.startfile"):
+            app.nav_action("rules")
+        self.assertEqual(app.feedback_kind, "success")
+
+    def test_warp_nav_action_toggles_and_persists(self):
+        app = self.app
+        initial_warp = app.warp_enabled
+        with patch.object(app, "reload_tun"):
+            app.nav_action("warp")
+            self.assertEqual(app.warp_enabled, not initial_warp)
+            app.nav_action("warp")
+            self.assertEqual(app.warp_enabled, initial_warp)
 
 
 if __name__ == "__main__":

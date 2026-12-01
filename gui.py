@@ -25,14 +25,16 @@ import tkinter.font as tkfont
 
 import engine  # noqa: F401  (patches subprocess -> CREATE_NO_WINDOW)
 from engine.winutil import APP_DIR
-from engine.network import (find_primary_adapters, measure_both_pings, adapter_enabled,
-                            detect_metric_preset, run_network_command, set_adapter_enabled)
+from engine.network import (find_primary_adapters, find_warp_adapter, scan_all_adapters, measure_both_pings, measure_system_ping,
+                            adapter_enabled, detect_metric_preset, run_network_command, set_adapter_enabled)
 from engine.proxy import DualNetProxy
 from engine.apps import find_steam
 from engine.tun_manager import TUNManager, is_admin, RULES_PATH
 from engine.autostart import is_autostart_installed, install_autostart, uninstall_autostart
 from engine.bandwidth import BandwidthSampler, format_rate
+from engine.performance import PerformanceSampler, PerformanceSnapshot
 from ui_preferences import PALETTES, LIGHT, display_settings, save_settings, translate
+from ui_dialogs import open_rule_editor, open_live_connections
 
 try:
     import pystray
@@ -46,7 +48,7 @@ except Exception:
 # Palette & fonts
 # ---------------------------------------------------------------------------
 C = LIGHT  # public light palette for preview tools
-COMPACT_W, COMPACT_H = 480, 180
+COMPACT_W, COMPACT_H = 480, 230
 
 W, H = 1120, 700
 _instance_mutex = None
@@ -80,12 +82,18 @@ class DualNetApp:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             pass
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("DualNet.Splitter.Router.v2")
+        except Exception:
+            pass
 
         preferences = display_settings(UI_STATE_PATH)
         self.theme = preferences["theme"]
         self.language = preferences["language"]
         self.compact = preferences["compact"]
         self.compact_topmost = preferences["compact_topmost"]
+        self.compact_anchor = preferences["compact_anchor"]
+        self.compact_monitor = preferences["compact_monitor"]
         self.colors = PALETTES[self.theme]
         self.root = tk.Tk()
         if autostart:
@@ -94,10 +102,32 @@ class DualNetApp:
         self.root.configure(bg=self.colors["bg"])
         self.root.resizable(False, False)
         self.apply_window_priority()
-        try:
-            self.root.iconbitmap(resource_path(os.path.join("assets", "dualnet.ico")))
-        except Exception:
-            pass
+
+        ico_path = resource_path(os.path.join("assets", "dualnet.ico"))
+        if os.path.exists(ico_path):
+            try:
+                self.root.iconbitmap(default=ico_path)
+            except Exception:
+                pass
+            try:
+                self.root.wm_iconbitmap(ico_path)
+            except Exception:
+                pass
+            try:
+                hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+                IMAGE_ICON = 1
+                LR_LOADFROMFILE = 0x00000010
+                LR_DEFAULTSIZE = 0x00000040
+                WM_SETICON = 0x0080
+                hicon = ctypes.windll.user32.LoadImageW(None, ico_path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE)
+                if hicon:
+                    ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, 1, hicon)
+                    ctypes.windll.user32.SendMessageW(hwnd, WM_SETICON, 0, hicon)
+            except Exception:
+                pass
+
+        self._font_cache = {}
+        self.hist_lock = threading.Lock()
 
         # Fit the full dashboard on laptop screens as well as high-DPI monitors.
         self.S = min(self.root.winfo_fpixels("1i") / 96.0,
@@ -112,7 +142,11 @@ class DualNetApp:
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         width, height = (COMPACT_W, COMPACT_H) if self.compact else (W, H)
         pw, ph = round(width * self.S), round(height * self.S)
-        self.root.geometry(f"{pw}x{ph}+{(sw - pw) // 2}+{max(0, (sh - ph) // 2 - 20)}")
+        if self.compact and self.compact_anchor != "off":
+            ix, iy = self.compute_compact_position(pw, ph)
+        else:
+            ix, iy = (sw - pw) // 2, max(0, (sh - ph) // 2 - 20)
+        self.root.geometry(f"{pw}x{ph}{ix:+d}{iy:+d}")
 
         self.cv = tk.Canvas(self.root, width=pw, height=ph, bg=self.colors["bg"], highlightthickness=0, bd=0)
         self.cv.pack(fill="both", expand=True)
@@ -120,10 +154,15 @@ class DualNetApp:
         # ---- backend state
         self.wifi = None
         self.eth = None
+        self.warp = None
+        self.warp_enabled: bool = preferences.get("warp_enabled", False)
         self.wifi_ping: Optional[float] = None
         self.eth_ping: Optional[float] = None
+        self.system_ping: Optional[float] = None
         self.bandwidth = {"wifi": None, "lan": None}
+        self.top_apps = {"wifi": None, "lan": None}
         self.bandwidth_sampler = BandwidthSampler()
+        self.performance = PerformanceSnapshot()
         self.wifi_hist = deque([None] * 60, maxlen=60)
         self.lan_hist = deque([None] * 60, maxlen=60)
         self.tun = TUNManager()
@@ -141,6 +180,10 @@ class DualNetApp:
         self.autostart_ready = False
         self.tun_requested = bool(self.tun.is_running)
         self.last_tun_retry = 0.0
+        self._pending_tun_sig = None
+        self._pending_tun_since = 0.0
+        self._wifi_rto_streak = 0
+        self._wifi_rto_alerted = False
         self.running = True
         self.wake = threading.Event()
         self.tray_icon = None
@@ -159,13 +202,17 @@ class DualNetApp:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.bind("<Escape>", lambda e: self.end_tour() if self.tour_step is not None else None)
         self.root.bind("<F1>", lambda e: self.show_guide())
+        self.root.bind("<F2>", lambda e: open_live_connections(self))
         self.root.bind("<Right>", lambda e: self.advance_tour(1) if self.tour_step is not None else None)
         self.root.bind("<Left>", lambda e: self.advance_tour(-1) if self.tour_step else None)
+        self.root.bind("<Button-3>", self.show_context_menu)
+        self.cv.bind("<Button-3>", self.show_context_menu)
         self.root.after(0, self.start_tray)
         self.root.after(100, self.poll_tray)
 
         threading.Thread(target=self.monitor_worker, daemon=True).start()
         threading.Thread(target=self.bandwidth_worker, daemon=True).start()
+        threading.Thread(target=self.performance_worker, daemon=True).start()
         threading.Thread(target=self._load_autostart_state, daemon=True).start()
         self.root.after(300, self.refresh_ui)
         if autostart:
@@ -180,12 +227,22 @@ class DualNetApp:
 
     def set_display_preference(self, key, value):
         """Repaint on the Tk thread, keeping telemetry and services alive."""
-        if key not in ("theme", "language", "compact", "compact_topmost"):
+        if key not in ("theme", "language", "compact", "compact_topmost", "compact_anchor", "compact_monitor"):
             return
+        if key == "compact_anchor":
+            value = str(value or "off").lower()
+            if value not in ("off", "lt", "rt", "lb", "rb"):
+                value = "off"
+        elif key == "compact_monitor":
+            value = str(value or "primary").lower()
+            if value not in ("primary", "all") and not value.isdigit():
+                value = "primary"
         setattr(self, key, value)
         self.colors = PALETTES[self.theme]
         saved = save_settings(UI_STATE_PATH, theme=self.theme, language=self.language,
-                              compact=self.compact, compact_topmost=self.compact_topmost)
+                              compact=self.compact, compact_topmost=self.compact_topmost,
+                              compact_anchor=self.compact_anchor,
+                              compact_monitor=self.compact_monitor)
         self.rebuild_display()
         if self.tray_icon:
             try:
@@ -195,6 +252,95 @@ class DualNetApp:
         if not saved:
             self.notify(self.tr('Pengaturan tampilan belum tersimpan. Periksa izin folder aplikasi.'), "error")
 
+    def get_screen_work_area(self):
+        """Returns (left, top, right, bottom) of the primary monitor work area (excluding taskbar)."""
+        if os.name == "nt":
+            try:
+                class _RECT(ctypes.Structure):
+                    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+                rect = _RECT()
+                if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                    if rect.right > rect.left and rect.bottom > rect.top:
+                        return rect.left, rect.top, rect.right, rect.bottom
+            except Exception:
+                pass
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        return 0, 0, sw, max(100, sh - 48)
+
+    def get_monitors_work_areas(self):
+        """Returns sorted list of (left, top, right, bottom) work areas for all active monitors."""
+        if os.name == "nt":
+            try:
+                class _RECT(ctypes.Structure):
+                    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+                class _MONITORINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", ctypes.c_uint32), ("rcMonitor", _RECT),
+                                ("rcWork", _RECT), ("dwFlags", ctypes.c_uint32)]
+
+                monitors = []
+                MONITORENUMPROC = ctypes.WINFUNCTYPE(
+                    ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.POINTER(_RECT), ctypes.c_void_p,
+                )
+
+                def _cb(hmon, hdc, lprect, lparam):
+                    info = _MONITORINFO()
+                    info.cbSize = ctypes.sizeof(_MONITORINFO)
+                    if ctypes.windll.user32.GetMonitorInfoW(ctypes.c_void_p(hmon), ctypes.byref(info)):
+                        r = info.rcWork
+                        if r.right > r.left and r.bottom > r.top:
+                            monitors.append((r.left, r.top, r.right, r.bottom))
+                    return 1
+
+                cb_fn = MONITORENUMPROC(_cb)
+                ctypes.windll.user32.EnumDisplayMonitors(None, None, cb_fn, 0)
+                if monitors:
+                    monitors.sort(key=lambda r: (r[0], r[1]))
+                    return monitors
+            except Exception:
+                pass
+        return [self.get_screen_work_area()]
+
+    def compute_compact_position(self, pw, ph):
+        margin = 10
+        anchor = getattr(self, "compact_anchor", "off")
+        mode = getattr(self, "compact_monitor", "primary")
+        monitors = self.get_monitors_work_areas()
+
+        if mode == "all" and len(monitors) > 1:
+            if anchor == "lt":
+                left, top, right, bottom = min(monitors, key=lambda r: (r[0], r[1]))
+                return left + margin, top + margin
+            if anchor == "rt":
+                left, top, right, bottom = max(monitors, key=lambda r: (r[2], -r[1]))
+                return max(left, right - pw - margin), top + margin
+            if anchor == "lb":
+                left, top, right, bottom = min(monitors, key=lambda r: (r[0], -r[3]))
+                return left + margin, max(top, bottom - ph - margin)
+            if anchor == "rb":
+                left, top, right, bottom = max(monitors, key=lambda r: (r[2], r[3]))
+                return max(left, right - pw - margin), max(top, bottom - ph - margin)
+
+        if mode.isdigit() and 0 <= int(mode) < len(monitors):
+            left, top, right, bottom = monitors[int(mode)]
+        else:
+            left, top, right, bottom = self.get_screen_work_area()
+
+        if anchor == "lt":
+            return left + margin, top + margin
+        if anchor == "rt":
+            return max(left, right - pw - margin), top + margin
+        if anchor == "lb":
+            return left + margin, max(top, bottom - ph - margin)
+        if anchor == "rb":
+            return max(left, right - pw - margin), max(top, bottom - ph - margin)
+        x = max(left, min(self.root.winfo_x(), max(left, right - pw)))
+        y = max(top, min(self.root.winfo_y(), max(top, bottom - ph)))
+        return x, y
+
     def apply_window_priority(self):
         self.root.attributes("-topmost", bool(getattr(self, "compact", False)
                                              and getattr(self, "compact_topmost", False)))
@@ -203,10 +349,13 @@ class DualNetApp:
         self.apply_window_priority()
         width, height = (COMPACT_W, COMPACT_H) if self.compact else (W, H)
         pw, ph = round(width * self.S), round(height * self.S)
-        # Keep the current location where possible; fit expanded windows onscreen.
-        x = max(0, min(self.root.winfo_x(), self.root.winfo_screenwidth() - pw))
-        y = max(0, min(self.root.winfo_y(), self.root.winfo_screenheight() - ph - 50))
-        self.root.geometry(f"{pw}x{ph}+{x}+{y}")
+        if self.compact and getattr(self, "compact_anchor", "off") != "off":
+            x, y = self.compute_compact_position(pw, ph)
+        else:
+            # Keep the current location where possible; fit expanded windows onscreen.
+            x = max(0, min(self.root.winfo_x(), self.root.winfo_screenwidth() - pw))
+            y = max(0, min(self.root.winfo_y(), self.root.winfo_screenheight() - ph - 50))
+        self.root.geometry(f"{pw}x{ph}{x:+d}{y:+d}")
         self.root.configure(bg=self.colors["bg"])
         self.cv.delete("all")
         self.cv.configure(width=pw, height=ph, bg=self.colors["bg"], cursor="")
@@ -216,13 +365,14 @@ class DualNetApp:
         if self.tour_step is not None and not self.compact:
             self.draw_tour()
 
-    def build_display_controls(self, x, y):
+    def build_display_controls(self, x, y, compact_bar=False):
+        w_theme, w_lang, w_comp = (116, 112, 96) if compact_bar else (126, 120, 110)
         controls = [
-            ("theme", self.tr('Tema: Gelap') if self.theme == "dark" else self.tr('Tema: Terang'), 126,
+            ("theme", self.tr('Tema: Gelap') if self.theme == "dark" else self.tr('Tema: Terang'), w_theme,
              lambda: self.set_display_preference("theme", "light" if self.theme == "dark" else "dark")),
-            ("language", self.tr('Bahasa: ID') if self.language == "id" else "Language: EN", 120,
+            ("language", self.tr('Bahasa: ID') if self.language == "id" else "Language: EN", w_lang,
              lambda: self.set_display_preference("language", "en" if self.language == "id" else "id")),
-            ("compact", self.tr('↗ Lengkap') if self.compact else "↙ Compact", 110,
+            ("compact", self.tr('↗ Lengkap') if self.compact else "↙ Compact", w_comp,
              lambda: self.set_display_preference("compact", not self.compact)),
         ]
         for key, label, width, callback in controls:
@@ -238,35 +388,110 @@ class DualNetApp:
         self.rect(0, 0, COMPACT_W, 4, fill=self.colors["blue"])
         self.text(16, 17, "DUALNET / MONITOR", self.F(self.f_disp, 14))
         pin_tag = "display_compact_topmost"
-        self.rect(170, 7, 340, 27, fill=self.colors["blue"] if self.compact_topmost else self.colors["panel"],
+        self.rect(164, 7, 306, 27, fill=self.colors["blue"] if self.compact_topmost else self.colors["panel"],
                   outline=self.colors["blue"] if self.compact_topmost else self.colors["line"], tags=(pin_tag,))
-        self.text(255, 17, self.tr("✓ Selalu di atas" if self.compact_topmost else "Selalu di atas: OFF"),
-                  self.F(self.f_mono, 10), anchor="center",
+        self.text(235, 17, self.tr("✓ Selalu di atas" if self.compact_topmost else "Selalu di atas: OFF"),
+                  self.F(self.f_mono, 9), anchor="center",
                   fill=self.colors["on_accent"] if self.compact_topmost else self.colors["ink"], tags=(pin_tag,))
         self.clickable(pin_tag, lambda: self.set_display_preference("compact_topmost", not self.compact_topmost))
+        ax = 312
+        for code in ("lt", "rt", "lb", "rb"):
+            active = (self.compact_anchor == code)
+            atag = f"display_anchor_{code}"
+            self.rect(ax, 7, ax + 22, 27,
+                      fill=self.colors["blue"] if active else self.colors["panel"],
+                      outline=self.colors["blue"] if active else self.colors["line"],
+                      tags=(atag,))
+            self.text(ax + 11, 17, code.upper(), self.F(self.f_mono, 9, "bold" if active else "normal"),
+                      anchor="center",
+                      fill=self.colors["on_accent"] if active else self.colors["dim"],
+                      tags=(atag,))
+            self.clickable(atag, lambda c=code: self.set_display_preference(
+                "compact_anchor", "off" if self.compact_anchor == c else c))
+            ax += 24
         self.ids["clock"] = self.text(464, 17, "--:--:--", self.F(self.f_mono, 11), anchor="e")
-        self.build_display_controls(16, 42)
+        self.build_display_controls(16, 42, compact_bar=True)
+        multi_on = (self.compact_monitor == "all")
+        m_label = "ALL" if multi_on else (f"M{int(self.compact_monitor) + 1}" if self.compact_monitor.isdigit() else "1M")
+        mtag = "display_monitor_scope"
+        self.rect(364, 30, 412, 54,
+                  fill=self.colors["blue"] if multi_on else self.colors["panel"],
+                  outline=self.colors["blue"] if multi_on else self.colors["line"],
+                  tags=(mtag,))
+        self.text(388, 42, m_label, self.F(self.f_mono, 10, "bold" if multi_on else "normal"),
+                  anchor="center",
+                  fill=self.colors["on_accent"] if multi_on else self.colors["ink"],
+                  tags=(mtag,))
+        self.clickable(mtag, lambda: self.set_display_preference(
+            "compact_monitor", "primary" if self.compact_monitor == "all" else "all"))
         self.text(442, 42, "Tray", self.F(self.f_mono, 11), anchor="center", tags=("compact_tray",))
         self.rect(418, 30, 466, 54, outline=self.colors["line"], tags=("compact_tray",))
         self.clickable("compact_tray", self.to_tray)
         for key, x, title in (("wifi", 16, "WI-FI"), ("lan", 248, "LAN")):
             color = self.colors["blue"] if key == "wifi" else self.colors["ink"]
-            self.rect(x, 62, x + 216, 136, fill=self.colors["panel"], outline=self.colors["line"])
+            self.rect(x, 62, x + 216, 150, fill=self.colors["panel"], outline=self.colors["line"])
             self.text(x + 10, 75, title, self.F(self.f_mono, 11, "bold"), fill=color)
             self.ids[f"{key}_tag"] = self.text(x + 206, 75, "", self.F(self.f_mono, 9), anchor="e")
             self.ids[f"{key}_big"] = self.text(x + 10, 101, "--", self.F(self.f_cond, 32), fill=color)
             self.ids[f"{key}_unit"] = self.text(x + 80, 108, "ms", self.F(self.f_disp, 11), fill=color)
-            self.ids[f"{key}_bandwidth"] = self.text(x + 10, 125, "↓ -- B/s  ↑ -- B/s",
+            self.ids[f"{key}_bandwidth"] = self.text(x + 10, 124, "↓ -- B/s  ↑ -- B/s",
                                                       self.F(self.f_mono, 10), fill=color)
+            self.ids[f"{key}_top_app"] = self.text(x + 10, 140, "▸ --",
+                                                   self.F(self.f_mono, 9), fill=self.colors["dim"])
             self.ids[f"{key}_ip"] = self.text(x + 102, 103, "", self.F(self.f_mono, 9), fill=self.colors["dim"])
-        self.graph = (16, 144, 232, 174)
+        self.graph = (16, 158, 232, 188)
         self.rect(*self.graph, fill=self.colors["panel"], outline=self.colors["line"])
         self.grid_lbl = []
-        self.line(16, 159, 232, 159, fill=self.colors["faint"], dash=(2, 3))
+        self.line(16, 173, 232, 173, fill=self.colors["faint"], dash=(2, 3))
         for key, color in (("wifi", "blue"), ("lan", "lime_dk")):
             self.ids[f"{key}_line"] = self.cv.create_line(0, 0, 1, 1, fill=self.colors[color], width=2 * self.S)
-        self.ids["service_status"] = self.text(464, 149, "", self.F(self.f_mono, 10), anchor="e")
-        self.ids["status"] = self.text(248, 168, "", self.F(self.f_mono, 10), width=216 * self.S)
+        self.ids["service_status"] = self.text(464, 163, "", self.F(self.f_mono, 10), anchor="e")
+        self.ids["status"] = self.text(248, 182, "", self.F(self.f_mono, 10), width=216 * self.S)
+        for key, label, left, right in (
+            ("cpu", "CPU", 16, 108),
+            ("ram", "RAM", 116, 300),
+            ("vram", "GPU VRAM", 308, 464),
+        ):
+            self.rect(left, 194, right, 225, fill=self.colors["panel"], outline=self.colors["line"])
+            self.text(left + 8, 202, label, self.F(self.f_mono, 9, "bold"), fill=self.colors["dim"])
+            self.ids[key] = self.text(left + 8, 215, "—", self.F(self.f_mono, 11))
+
+    def _update_top_app_label(self, key, online, max_width=196):
+        item_id = self.ids.get(f"{key}_top_app")
+        if not item_id:
+            return
+        top_font = self.F(self.f_mono, 9)
+        top = self.top_apps.get(key) if online else None
+        if top:
+            proc_name, proc_rate = top
+            top_txt = f"▸ {proc_name} · {format_rate(proc_rate)}"
+            if self.measure(top_font, top_txt) > max_width:
+                rate_sfx = f" · {format_rate(proc_rate)}"
+                short = proc_name
+                while len(short) > 4 and self.measure(top_font, f"▸ {short}…{rate_sfx}") > max_width:
+                    short = short[:-1]
+                top_txt = f"▸ {short}…{rate_sfx}"
+            top_col = self.colors["ink"]
+        elif online and self.tun.is_running:
+            top_txt = "▸ idle"
+            top_col = self.colors["dim"]
+        else:
+            top_txt = "▸ --"
+            top_col = self.colors["dim"]
+        self.cv.itemconfig(item_id, text=top_txt, fill=top_col)
+
+    def _update_performance_cards(self):
+        snapshot = self.performance
+        gib = 1024 ** 3
+        cpu = f"{snapshot.cpu_percent}%" if snapshot.cpu_percent is not None else "—"
+        ram = "—"
+        if snapshot.ram_bytes is not None:
+            used, total = snapshot.ram_bytes
+            ram = f"{used / gib:.1f} / {total / gib:.1f} GiB"
+        vram = f"{snapshot.gpu_dedicated_bytes / gib:.1f} GiB" if snapshot.gpu_dedicated_bytes is not None else "—"
+        for key, value in (("cpu", cpu), ("ram", ram), ("vram", vram)):
+            if key in self.ids:
+                self.cv.itemconfig(self.ids[key], text=value)
 
     def refresh_compact(self):
         for key, adapter, ip, ping in (("wifi", self.wifi, self.wifi_ip(), self.wifi_ping),
@@ -277,12 +502,14 @@ class DualNetApp:
             label = (f"↓ {format_rate(rates[0])}  ↑ {format_rate(rates[1])}"
                      if ip and rates is not None else "↓ -- B/s  ↑ -- B/s")
             self.cv.itemconfig(self.ids[f"{key}_bandwidth"], text=label)
+            self._update_top_app_label(key, bool(ip), max_width=196)
             state = ip or self.tr('Tidak ditemukan' if not adapter else
                                   'Nonaktif' if not adapter_enabled(adapter) else 'Belum tersambung')
             self.cv.itemconfig(self.ids[f"{key}_ip"], text=state)
         tun = self.tr('PROSES' if self.busy["tun"] else 'AKTIF' if self.tun.is_running else "OFF")
         proxy = self.tr('PROSES' if self.busy["proxy"] else 'AKTIF' if self.proxy and self.proxy.is_running else "OFF")
-        self.cv.itemconfig(self.ids["service_status"], text=f"TUN {tun}  ·  PROXY {proxy}")
+        warp_txt = " · WARP" if self.warp_enabled and self.is_warp_connected() else ""
+        self.cv.itemconfig(self.ids["service_status"], text=f"TUN {tun}{warp_txt}  ·  PROXY {proxy}")
         self.draw_graph()
         color = self.colors["red"] if self.feedback_kind == "error" else self.colors["dim"]
         # One line, with ellipsis, keeps long diagnostics inside the small window.
@@ -293,12 +520,16 @@ class DualNetApp:
                 message = message[:-1]
             message += "…"
         self.cv.itemconfig(self.ids["status"], text=message, fill=color)
+        self._update_performance_cards()
 
     def s(self, *v):
         return [x * self.S for x in v]
 
     def F(self, family, px, weight="normal"):
-        return (family, -max(1, int(round(px * self.S))), weight)
+        key = (family, round(px * self.S), weight)
+        if key not in self._font_cache:
+            self._font_cache[key] = (family, -max(1, int(round(px * self.S))), weight)
+        return self._font_cache[key]
 
     def text(self, x, y, txt, font, fill=None, anchor="w", **kw):
         return self.cv.create_text(*self.s(x, y), text=self.tr(txt), font=font, fill=fill or self.colors["ink"], anchor=anchor, **kw)
@@ -311,7 +542,10 @@ class DualNetApp:
         return self.cv.create_line(*self.s(*pts), fill=fill or self.colors["line"], width=width * self.S, **kw)
 
     def measure(self, font, txt):
-        return tkfont.Font(root=self.root, font=font).measure(txt) / self.S
+        try:
+            return tkfont.Font(root=self.root, font=font).measure(txt) / self.S
+        except Exception:
+            return len(txt) * 8
 
     def clickable(self, tag, cb):
         self.cv.tag_bind(tag, "<Button-1>", lambda e: cb())
@@ -383,16 +617,18 @@ class DualNetApp:
         self.ids["lan_tag"] = self.text(1080, 126, "○ WAIT", self.F(self.f_mono, 9), fill=self.colors["dim"], anchor="e")
         for key, x, color in (("wifi", 640, self.colors["blue"]), ("lan", 870, self.colors["ink"])):
             self.ids[f"{key}_bandwidth"] = self.text(
-                x, 230, "↓ -- B/s   ↑ -- B/s", self.F(self.f_mono, 11), fill=color)
+                x, 228, "↓ -- B/s   ↑ -- B/s", self.F(self.f_mono, 11), fill=color)
+            self.ids[f"{key}_top_app"] = self.text(
+                x, 244, "▸ --", self.F(self.f_mono, 9), fill=self.colors["dim"])
 
         # divider with x marks
-        self.line(640, 246, 1080, 246, fill=self.colors["ink"], width=2)
+        self.line(640, 258, 1080, 258, fill=self.colors["ink"], width=2)
         for k, x in enumerate((990, 1010, 1030, 1050)):
-            self.text(x, 258, "×", mono10, fill=self.colors["blue"] if k == 2 else self.colors["ink"], anchor="center")
-        self.text(640, 258, "ICMP ▸ 1.1.1.1 / fallback 8.8.8.8", self.F(self.f_mono, 10), fill=self.colors["dim"])
+            self.text(x, 269, "×", mono10, fill=self.colors["blue"] if k == 2 else self.colors["ink"], anchor="center")
+        self.text(640, 269, "ICMP ▸ 1.1.1.1 / fallback 8.8.8.8", self.F(self.f_mono, 10), fill=self.colors["dim"])
 
         # graph
-        gx1, gy1, gx2, gy2 = 690, 274, 1080, 400
+        gx1, gy1, gx2, gy2 = 690, 284, 1080, 400
         self.graph = (gx1, gy1, gx2, gy2)
         self.rect(gx1, gy1, gx2, gy2, fill=self.colors["panel"], outline=self.colors["line"])
         self.grid_lbl = []
@@ -407,6 +643,8 @@ class DualNetApp:
         self.text(706, 414, "WI-FI", self.F(self.f_mono, 10))
         self.rect(760, 409, 770, 419, fill=self.colors["lime_dk"])
         self.text(776, 414, "LAN", self.F(self.f_mono, 10))
+        self.text(840, 414, "[LIVE MONITOR · F2]", self.F(self.f_mono, 10, "bold"), fill=self.colors["blue"], tags=("btn_live_mon",))
+        self.clickable("btn_live_mon", lambda: open_live_connections(self))
         self.text(1080, 414, "60s WINDOW", self.F(self.f_mono, 10), fill=self.colors["dim"], anchor="e")
 
         # presets
@@ -435,6 +673,16 @@ class DualNetApp:
 
         self.ids["proxy_stats"] = self.text(640, 532, "PROXY ▸ OFF", self.F(self.f_mono, 11), fill=self.colors["dim"])
 
+        # ---- system telemetry strip (CPU / RAM / GPU VRAM) in Full UI
+        for key, label, left, right in (
+            ("cpu", "CPU", 170, 254),
+            ("ram", "RAM", 262, 444),
+            ("vram", "GPU VRAM", 452, 600),
+        ):
+            self.rect(left, 528, right, 558, fill=self.colors["panel"], outline=self.colors["line"])
+            self.text(left + 8, 536, label, self.F(self.f_mono, 9, "bold"), fill=self.colors["dim"])
+            self.ids[key] = self.text(left + 8, 549, "—", self.F(self.f_mono, 11))
+
         # ---- link quality bar
         self.text(40, 566, "[ Link Quality ]", mono10)
         self.rect(166, 561, 174, 569, fill=self.colors["blue"])
@@ -447,7 +695,7 @@ class DualNetApp:
 
         # ---- bottom nav
         self.text(40, 630, "|— DUALNET —|", self.F(self.f_mono, 10), fill=self.colors["dim"])
-        nav = [("autostart", "Autostart"), ("rules", "Edit Rules"), ("steam", "Steam via LAN"),
+        nav = [("autostart", "Autostart"), ("rules", "Edit Rules"), ("warp", "WARP"), ("steam", "Steam via LAN"),
                ("guide", "Guide"), ("refresh", "Refresh"), ("tray", "Tray")]
         self.nav_box = {}
         x = 170
@@ -543,6 +791,7 @@ class DualNetApp:
         cv.itemconfig(d["arrow"], fill=fg)
         cv.itemconfig(d["x"], fill=fg)
         cv.itemconfig(d["state"], text=state, fill=self.colors["on_accent"] if active else self.colors["blue"])
+        cv.tag_raise(d["state"])
 
     def set_rail(self, i, on, label_on="ONLINE"):
         t, st = self.rail[i]
@@ -553,8 +802,28 @@ class DualNetApp:
     # --------------------------------------------------------------- backend
     def scan_adapters(self):
         with self.adapter_lock:
-            self.wifi, self.eth = find_primary_adapters()
+            new_wifi, new_eth, new_warp = scan_all_adapters()
+            self.wifi = new_wifi
+            self.eth = new_eth
+            self.warp = new_warp
+        if self.proxy:
+            self.proxy.invalidate_ip_cache()
         return self.wifi, self.eth
+
+    def desired_tun_default_outbound(self) -> Optional[str]:
+        """Keep TUN's default route aligned when user activates Download metric preset."""
+        preset = detect_metric_preset(self.wifi, self.eth)
+        if preset == "download" and self.eth_ip():
+            return "lan"
+        return None
+
+    def desired_tun_signature(self):
+        if not self.wifi:
+            return None
+        wifi_alias = self.wifi.get("alias", "Wi-Fi")
+        eth_alias = self.eth.get("alias") if self.eth_ip() else None
+        warp_alias = self.warp_alias() if self.warp_enabled else None
+        return (wifi_alias, eth_alias, bool(self.warp_enabled), warp_alias, self.desired_tun_default_outbound())
 
     def toggle_adapter(self, key):
         if any(self.busy[k] for k in ("wifi", "lan", "preset")):
@@ -608,6 +877,16 @@ class DualNetApp:
                 return ip
         return None
 
+    def is_warp_connected(self) -> bool:
+        with self.adapter_lock:
+            return bool(self.warp and self.warp.get("state") == "Up")
+
+    def warp_alias(self) -> Optional[str]:
+        with self.adapter_lock:
+            if self.warp and self.warp.get("state") == "Up":
+                return self.warp.get("alias", "CloudflareWARP")
+        return None
+
     def monitor_worker(self):
         last_adapters = 0.0
         while self.running:
@@ -623,13 +902,28 @@ class DualNetApp:
                         self.notify(self.tr('Refresh gagal. Coba lagi setelah beberapa saat.'), "error")
                 last_adapters = time.time()
             w_ip, e_ip = self.wifi_ip(), self.eth_ip()
+            wp, ep, system_ping = None, None, None
             try:
                 wp, ep = measure_both_pings(w_ip, e_ip)
+                if ((w_ip and wp is None) or (e_ip and ep is None)) and self.is_warp_connected():
+                    system_ping = measure_system_ping()
             except Exception:
-                wp, ep = None, None
-            self.wifi_ping, self.eth_ping = wp, ep
-            self.wifi_hist.append(wp if w_ip else None)
-            self.lan_hist.append(ep if e_ip else None)
+                pass
+            self.wifi_ping, self.eth_ping, self.system_ping = wp, ep, system_ping
+            with self.hist_lock:
+                self.wifi_hist.append(wp if w_ip else None)
+                self.lan_hist.append(ep if e_ip else None)
+            if w_ip and wp is None and system_ping is None:
+                self._wifi_rto_streak += 1
+                if self._wifi_rto_streak == 5 and not self._wifi_rto_alerted:
+                    self._wifi_rto_alerted = True
+                    if e_ip and ep is not None:
+                        self.notify(self.tr('Peringatan: Wi-Fi RTO 5 detik berturut-turut, sementara LAN aktif.'), "error")
+                    else:
+                        self.notify(self.tr('Peringatan: Wi-Fi RTO 5 detik berturut-turut.'), "error")
+            else:
+                self._wifi_rto_streak = 0
+                self._wifi_rto_alerted = False
             if self.proxy:
                 try:
                     self.proxy.stats.update_speed()
@@ -642,6 +936,18 @@ class DualNetApp:
                             and time.monotonic() - self.last_tun_retry >= 15):
                         self.last_tun_retry = time.monotonic()
                         self.toggle("tun")
+                    elif healthy and self.tun.active_signature is not None:
+                        desired = self.desired_tun_signature()
+                        if desired is not None and desired != self.tun.active_signature:
+                            now_m = time.monotonic()
+                            if self._pending_tun_sig != desired:
+                                self._pending_tun_sig = desired
+                                self._pending_tun_since = now_m
+                            elif now_m - self._pending_tun_since >= 4.0:
+                                self._pending_tun_sig = None
+                                self.reload_tun("topology_change")
+                        else:
+                            self._pending_tun_sig = None
                 except Exception:
                     pass
             self.wake.wait(1.0)
@@ -656,8 +962,28 @@ class DualNetApp:
                 "wifi": self.bandwidth_sampler.sample("wifi", self.wifi),
                 "lan": self.bandwidth_sampler.sample("lan", self.eth),
             }
+            if self.tun.is_running:
+                try:
+                    self.top_apps = self.tun.sample_top_apps()
+                except Exception:
+                    self.top_apps = {"wifi": None, "lan": None}
+            else:
+                self.top_apps = {"wifi": None, "lan": None}
             # Separate from ping timeouts and the slower adapter scan.
             time.sleep(max(0.05, 1.0 - (time.monotonic() - started)))
+
+    def performance_worker(self):
+        sampler = None
+        try:
+            while self.running:
+                started = time.monotonic()
+                if sampler is None:
+                    sampler = PerformanceSampler()
+                self.performance = sampler.sample()
+                time.sleep(max(0.05, 1.0 - (time.monotonic() - started)))
+        finally:
+            if sampler is not None:
+                sampler.close()
 
     def autostart_worker(self):
         deadline = time.monotonic() + 90
@@ -702,6 +1028,14 @@ class DualNetApp:
     def refresh_ui(self, schedule=True):
         if not self.running:
             return
+        if schedule:
+            self.root.after(250, self.refresh_ui)
+        try:
+            self._do_refresh_ui()
+        except Exception:
+            pass
+
+    def _do_refresh_ui(self):
         cv = self.cv
         cv.itemconfig(self.ids["clock"], text=time.strftime("%H:%M:%S"))
         if _show_event and ctypes.windll.kernel32.WaitForSingleObject(ctypes.c_void_p(_show_event), 0) == 0:
@@ -709,8 +1043,6 @@ class DualNetApp:
 
         if self.compact:
             self.refresh_compact()
-            if schedule:
-                self.root.after(250, self.refresh_ui)
             return
 
         # Adapter connection state and power controls.
@@ -726,22 +1058,29 @@ class DualNetApp:
         self.set_big("lan", self.eth_ping, bool(e_ip), self.colors["ink"])
         self.update_preset_ui()
         for key, online in (("wifi", bool(w_ip)), ("lan", bool(e_ip))):
-            rates = self.bandwidth[key]
+            rates = self.bandwidth.get(key)
             if online and rates is not None:
                 label = f"↓ {format_rate(rates[0])}  ↑ {format_rate(rates[1])}"
             else:
                 label = "↓ -- B/s  ↑ -- B/s"
             cv.itemconfig(self.ids[f"{key}_bandwidth"], text=label,
                           fill=(self.colors["blue"] if key == "wifi" else self.colors["ink"]) if online else self.colors["dim"])
+            self._update_top_app_label(key, online, max_width=210)
+        self._update_performance_cards()
 
         # TUN
         tun_on = bool(self.tun and self.tun.is_running)
         if self.busy["tun"]:
             sub, state = self.tr('MEMPROSES...'), "WAIT"
         elif tun_on:
-            dn = len(self.tun.rules.get("download_processes", []))
-            gm = len(self.tun.rules.get("gaming_processes", []))
-            sub, state = f"{dn} APPS → LAN  ·  {gm} GAMES → WI-FI  ·  WINTUN", "ACTIVE"
+            rules = getattr(self.tun, "rules", None) or {}
+            dn = len(rules.get("download_processes", [])) if isinstance(rules, dict) else 0
+            gm = len(rules.get("gaming_processes", [])) if isinstance(rules, dict) else 0
+            if self.warp_enabled:
+                warp_badge = self.tr('WARP: AKTIF') if self.is_warp_connected() else self.tr('WARP: FALLBACK DIRECT')
+                sub, state = f"{dn} APPS → LAN  ·  {gm} GAMES → {warp_badge}  ·  WINTUN", "ACTIVE"
+            else:
+                sub, state = f"{dn} APPS → LAN  ·  {gm} GAMES → WI-FI  ·  WINTUN", "ACTIVE"
         else:
             sub, state = self.tr('KLIK UNTUK AKTIFKAN ZERO-CONFIG SPLIT'), "OFF"
         self.set_card("tun", tun_on, sub, state)
@@ -766,18 +1105,36 @@ class DualNetApp:
         else:
             cv.itemconfig(self.ids["proxy_stats"], fill=self.colors["dim"], text="PROXY ▸ OFF")
 
-        # Graph + quality
+        # Graph + quality (composite: latency + jitter + packet loss over 60s window)
         self.draw_graph()
-        q = 0.0
-        if self.wifi_ping is not None:
-            q = max(5.0, min(100.0, 100 - (self.wifi_ping - 15) * 0.7))
+        with self.hist_lock:
+            w_samples = list(self.wifi_hist)
+        valid_pings = [v for v in w_samples if v is not None]
+        if valid_pings:
+            avg_ping = sum(valid_pings) / len(valid_pings)
+            jitter = (sum(abs(valid_pings[i] - valid_pings[i - 1]) for i in range(1, len(valid_pings)))
+                      / (len(valid_pings) - 1)) if len(valid_pings) > 1 else 0.0
+            # Packet loss measured only after the first valid sample in the window
+            first_idx = next(i for i, v in enumerate(w_samples) if v is not None)
+            active_window = w_samples[first_idx:]
+            loss_pct = (sum(1 for v in active_window if v is None) / len(active_window)) * 100.0 if active_window else 0.0
+            q = 100.0 - max(0.0, avg_ping - 15.0) * 0.65 - jitter * 1.1 - loss_pct * 2.0
+            q = max(5.0, min(100.0, q))
+            q_label = f"{q:.0f}%  ·  JITTER {jitter:.0f}ms  ·  LOSS {loss_pct:.0f}%"
+        else:
+            q = 0.0
+            q_label = "0%"
         x2 = 42 + (1078 - 42) * q / 100
         cv.coords(self.ids["q_bar"], *self.s(42, 580, max(43, x2), 592))
-        cv.itemconfig(self.ids["q_pct"], text=f"{q:.0f}%")
+        cv.itemconfig(self.ids["q_pct"], text=q_label)
 
-        # Nav autostart
-        box, chk = self.nav_box["autostart"]
-        cv.itemconfig(chk, state="normal" if self.autostart_on else "hidden")
+        # Nav autostart & warp
+        if "autostart" in self.nav_box:
+            box, chk = self.nav_box["autostart"]
+            cv.itemconfig(chk, state="normal" if self.autostart_on else "hidden")
+        if "warp" in self.nav_box:
+            box, chk = self.nav_box["warp"]
+            cv.itemconfig(chk, state="normal" if self.warp_enabled else "hidden")
         feedback_colors = {"info": self.colors["blue"], "progress": self.colors["blue"],
                            "success": self.colors["lime_dk"], "error": self.colors["red"]}
         color = feedback_colors.get(self.feedback_kind, self.colors["blue"])
@@ -789,9 +1146,6 @@ class DualNetApp:
         cv.itemconfig(self.ids["feedback_bg"], width=(2 if time.monotonic() - self.feedback_started < 1.2 else 1) * self.S)
         cv.itemconfig(self.ids["feedback_symbol"], text=symbol, fill=color)
         cv.itemconfig(self.ids["status"], text=self.tr(self.status))
-
-        if schedule:
-            self.root.after(250, self.refresh_ui)
 
     def update_adapter_card(self, key, adapter, ip):
         enabled = adapter_enabled(adapter)
@@ -843,12 +1197,17 @@ class DualNetApp:
         big, unit, tag = self.ids[f"{which}_big"], self.ids[f"{which}_unit"], self.ids[f"{which}_tag"]
         x0 = (26 if which == "wifi" else 258) if self.compact else (636 if which == "wifi" else 866)
         font_size, unit_y = (32, 108) if self.compact else (84, 204)
+        system_ping = self.system_ping if online and ping is None else None
+        if system_ping is not None:
+            ping = system_ping
         if ping is not None:
             txt = f"{ping:.0f}"
             col = color
             tag_txt, tag_col = "● LIVE", (self.colors["blue"] if which == "wifi" else self.colors["lime_dk"])
             if ping >= 100:
                 col, tag_txt, tag_col = self.colors["red"], "● HIGH", self.colors["red"]
+            if system_ping is not None:
+                tag_txt = "● SYSTEM"
         elif online:
             txt, col, tag_txt, tag_col = "RTO", self.colors["red"], "● RTO", self.colors["red"]
         else:
@@ -864,27 +1223,33 @@ class DualNetApp:
         self.cv.itemconfig(tag, text=tag_txt, fill=tag_col)
 
     def draw_graph(self):
-        gx1, gy1, gx2, gy2 = self.graph
-        vals = [v for v in list(self.wifi_hist) + list(self.lan_hist) if v is not None]
-        top = 100
-        if vals:
-            top = max(100, int((max(vals) * 1.2) // 50 + 1) * 50)
-        for k, lbl in enumerate(self.grid_lbl):
-            self.cv.itemconfig(lbl, text=str(int(top * (1 - k * 0.5))))
-        py1, py2 = gy1 + 8, gy2 - 8
-        n = 60
-        for key, hist in (("wifi_line", self.wifi_hist), ("lan_line", self.lan_hist)):
-            pts = []
-            for i, v in enumerate(hist):
-                x = gx1 + 4 + (gx2 - gx1 - 8) * i / (n - 1)
-                if v is None:
-                    y = py2
-                else:
-                    y = py2 - (py2 - py1) * min(v, top) / top
-                pts += [x, y]
-            self.cv.coords(self.ids[key], *self.s(*pts))
-            has = any(v is not None for v in hist)
-            self.cv.itemconfig(self.ids[key], state="normal" if has else "hidden")
+        try:
+            gx1, gy1, gx2, gy2 = self.graph
+            with self.hist_lock:
+                w_hist = list(self.wifi_hist)
+                e_hist = list(self.lan_hist)
+            vals = [v for v in w_hist + e_hist if v is not None]
+            top = 100
+            if vals:
+                top = max(100, int((max(vals) * 1.2) // 50 + 1) * 50)
+            for k, lbl in enumerate(self.grid_lbl):
+                self.cv.itemconfig(lbl, text=str(int(top * (1 - k * 0.5))))
+            py1, py2 = gy1 + 8, gy2 - 8
+            n = 60
+            for key, hist in (("wifi_line", w_hist), ("lan_line", e_hist)):
+                pts = []
+                for i, v in enumerate(hist):
+                    x = gx1 + 4 + (gx2 - gx1 - 8) * i / (n - 1)
+                    if v is None:
+                        y = py2
+                    else:
+                        y = py2 - (py2 - py1) * min(v, top) / top
+                    pts += [x, y]
+                self.cv.coords(self.ids[key], *self.s(*pts))
+                has = any(v is not None for v in hist)
+                self.cv.itemconfig(self.ids[key], state="normal" if has else "hidden")
+        except Exception:
+            pass
 
     # --------------------------------------------------------------- actions
     def toggle(self, key):
@@ -907,7 +1272,14 @@ class DualNetApp:
                             msg = self.tr('Gagal: adapter Wi-Fi tidak ditemukan.')
                         else:
                             eth_alias = self.eth.get("alias") if self.eth_ip() else None
-                            ok, msg = self.tun.start(self.wifi.get("alias", "Wi-Fi"), eth_alias)
+                            warp_alias = self.warp_alias() if self.warp_enabled else None
+                            ok, msg = self.tun.start(
+                                self.wifi.get("alias", "Wi-Fi"),
+                                eth_alias,
+                                warp_enabled=self.warp_enabled,
+                                warp_alias=warp_alias,
+                                default_outbound_override=self.desired_tun_default_outbound(),
+                            )
                     self.notify(msg, "success" if ok else "error")
                 finally:
                     self.busy["tun"] = False
@@ -924,6 +1296,40 @@ class DualNetApp:
                 finally:
                     self.busy["proxy"] = False
             self.bg(work, self.tr('Mengubah status Proxy Engine...'))
+
+    def reload_tun(self, reason="config_change"):
+        """Reloads the TUN service in the background to apply configuration changes."""
+        if self.busy.get("tun"):
+            return
+        self.busy["tun"] = True
+
+        def work():
+            try:
+                self.scan_adapters()
+                if not self.wifi:
+                    ok = False
+                    msg = self.tr('Gagal: adapter Wi-Fi tidak ditemukan.')
+                else:
+                    eth_alias = self.eth.get("alias") if self.eth_ip() else None
+                    warp_alias = self.warp_alias() if self.warp_enabled else None
+                    ok, msg = self.tun.restart(
+                        self.wifi.get("alias", "Wi-Fi"),
+                        eth_alias,
+                        warp_enabled=self.warp_enabled,
+                        warp_alias=warp_alias,
+                        default_outbound_override=self.desired_tun_default_outbound(),
+                    )
+                self.notify(msg, "success" if ok else "error")
+            finally:
+                self.busy["tun"] = False
+
+        reason_msg = {
+            "warp_toggle": self.tr('Menerapkan konfigurasi rute WARP ke TUN...'),
+            "topology_change": self.tr('Perubahan adapter/LAN terdeteksi — memperbarui rute TUN...'),
+            "preset_change": self.tr('Menyelaraskan rute default TUN dengan preset metric...'),
+            "rules_saved": self.tr('Menerapkan aturan routing baru ke TUN...'),
+        }.get(reason, self.tr('Memuat ulang konfigurasi TUN...'))
+        self.bg(work, reason_msg)
 
     def start_proxy(self):
         self.proxy = DualNetProxy(get_outbound_ip_fn=self.eth_ip, http_port=8080, socks_port=1080)
@@ -989,6 +1395,8 @@ class DualNetApp:
                         self.notify(self.tr('Preset gagal: {v0}', v0=proc.stderr.strip() or self.tr('izin Administrator dibatalkan / adapter tidak tersedia.')), "error")
                     elif detect_metric_preset(self.wifi, self.eth) == key:
                         self.notify(done, "success")
+                        if self.tun.is_running and not self.busy["tun"]:
+                            self.reload_tun("preset_change")
                     else:
                         self.notify(self.tr('Perintah preset selesai, tetapi pengaturan belum terkonfirmasi. Status menampilkan metric Windows yang terbaca.'), "error")
                 self.wake.set()
@@ -1000,9 +1408,202 @@ class DualNetApp:
         self.bg(work, self.tr('Menerapkan preset metric...'))
 
     def flash_nav(self, key):
+        if not hasattr(self, "nav_box") or key not in self.nav_box:
+            return
         box, chk = self.nav_box[key]
         self.cv.itemconfig(chk, state="normal")
         self.root.after(700, lambda: self.cv.itemconfig(chk, state="hidden"))
+
+    def create_context_menu(self):
+        menu = tk.Menu(
+            self.root,
+            tearoff=0,
+            bg=self.colors["panel"],
+            fg=self.colors["ink"],
+            activebackground=self.colors["blue"],
+            activeforeground=self.colors["on_accent"],
+            bd=1,
+            relief="solid",
+        )
+
+        def make_sub():
+            return tk.Menu(
+                menu,
+                tearoff=0,
+                bg=self.colors["panel"],
+                fg=self.colors["ink"],
+                activebackground=self.colors["blue"],
+                activeforeground=self.colors["on_accent"],
+                bd=1,
+                relief="solid",
+            )
+
+        # 1. Routing Engines (TUN & Proxy)
+        tun_on = bool(self.tun and self.tun.is_running)
+        if self.busy.get("tun"):
+            tun_lbl = self.tr('TUN Mode: Memproses...')
+        elif tun_on:
+            tun_lbl = f"✓ {self.tr('TUN Mode: AKTIF')}"
+        else:
+            tun_lbl = f"   {self.tr('TUN Mode: OFF')}"
+        menu.add_command(label=tun_lbl, command=lambda: self.toggle("tun"))
+
+        p_on = bool(self.proxy and self.proxy.is_running)
+        if self.busy.get("proxy"):
+            proxy_lbl = self.tr('Proxy: Memproses...')
+        elif p_on:
+            proxy_lbl = f"✓ {self.tr('Proxy: AKTIF')}"
+        else:
+            proxy_lbl = f"   {self.tr('Proxy: OFF')}"
+        menu.add_command(label=proxy_lbl, command=lambda: self.toggle("proxy"))
+
+        warp_mark = "✓ " if self.warp_enabled else "   "
+        warp_status = f" ({'Connected' if self.is_warp_connected() else 'Offline'})" if self.warp_enabled else ""
+        menu.add_command(label=f"{warp_mark}{self.tr('WARP Tunnel (1.1.1.1)')}{warp_status}", command=lambda: self.nav_action("warp"))
+
+        menu.add_separator()
+
+        # 2. Preset Metric Submenu
+        current_preset = detect_metric_preset(self.wifi, self.eth)
+        preset_names = {"gaming": "GAMING", "download": "DOWNLOAD", "reset": "AUTO", "custom": self.tr("CUSTOM")}
+        active_preset_name = preset_names.get(current_preset, self.tr("BELUM TERBACA"))
+        if self.pending_preset:
+            active_preset_name = self.tr("PROSES...")
+        preset_menu = make_sub()
+        presets = [
+            ("gaming", self.tr("Mode Gaming"), "Wi-Fi 10 / LAN 50"),
+            ("download", self.tr("Mode Download"), "LAN 10 / Wi-Fi 50"),
+            ("reset", self.tr("Mode Auto"), self.tr("Reset Metric")),
+        ]
+        for key, title, desc in presets:
+            active = (current_preset == key)
+            mark = "✓ " if active else "   "
+            preset_menu.add_command(
+                label=f"{mark}{title} ({desc})",
+                command=lambda k=key: self.apply_preset(k)
+            )
+        menu.add_cascade(label=f"{self.tr('Preset Metric')} [{active_preset_name}]", menu=preset_menu)
+
+        # 3. Adapter Submenu
+        adapter_menu = make_sub()
+        for key, label in (("wifi", "Wi-Fi"), ("lan", "LAN")):
+            adapter = self.wifi if key == "wifi" else self.eth
+            enabled = adapter_enabled(adapter) if adapter else False
+            ip = self.wifi_ip() if key == "wifi" else self.eth_ip()
+            if not adapter or not adapter.get("index"):
+                lbl = f"   {label}: {self.tr('Tidak Ditemukan')}"
+                st = "disabled"
+            elif self.busy.get(key):
+                lbl = f"   {label}: {self.tr('PROSES...')}"
+                st = "disabled"
+            elif enabled:
+                ip_str = f" ({ip})" if ip else ""
+                lbl = f"✓ {self.tr('Matikan {v0}', v0=label)}{ip_str}"
+                st = "normal"
+            else:
+                lbl = f"   {self.tr('Aktifkan {v0}', v0=label)} ({self.tr('Nonaktif')})"
+                st = "normal"
+            adapter_menu.add_command(label=lbl, command=lambda k=key: self.toggle_adapter(k), state=st)
+        menu.add_cascade(label=self.tr("Adapter Jaringan"), menu=adapter_menu)
+
+        menu.add_separator()
+
+        # 4. Utilities & Integration
+        auto_mark = "✓ " if self.autostart_on else "   "
+        menu.add_command(label=f"{auto_mark}{self.tr('Jalankan saat Boot (Autostart)')}",
+                         command=lambda: self.nav_action("autostart"))
+        menu.add_command(label=f"   {self.tr('Edit Rules (routing_rules.json)')}",
+                         command=lambda: self.nav_action("rules"))
+        menu.add_command(label=f"   {self.tr('Live Monitor Koneksi (F2)')}",
+                         command=lambda: open_live_connections(self))
+        menu.add_command(label=f"   {self.tr('Buka Steam via LAN')}",
+                         command=lambda: self.nav_action("steam"))
+        menu.add_command(label=f"   {self.tr('Pindai Ulang Jaringan (Refresh)')}",
+                         command=lambda: self.nav_action("refresh"))
+
+        menu.add_separator()
+
+        # 5. Display Preferences
+        menu.add_command(label=f"   {self.tr('↗ Mode Lengkap')}",
+                         command=lambda: self.set_display_preference("compact", False))
+        pin_mark = "✓ " if self.compact_topmost else "   "
+        menu.add_command(label=f"{pin_mark}{self.tr('Selalu di Atas')}",
+                         command=lambda: self.set_display_preference("compact_topmost", not self.compact_topmost))
+        anchor_menu = make_sub()
+        for code, title in (
+            ("off", self.tr("Bebas (OFF)")),
+            ("lt", "LT — Kiri Atas"),
+            ("rt", "RT — Kanan Atas"),
+            ("lb", "LB — Kiri Bawah"),
+            ("rb", "RB — Kanan Bawah"),
+        ):
+            amark = "✓ " if self.compact_anchor == code else "   "
+            anchor_menu.add_command(
+                label=f"{amark}{title}",
+                command=lambda c=code: self.set_display_preference("compact_anchor", c),
+            )
+        anchor_menu.add_separator()
+        anchor_menu.add_command(
+            label=f"{'✓ ' if self.compact_monitor == 'all' else '   '}Multi-Display (All Displays)",
+            command=lambda: self.set_display_preference(
+                "compact_monitor", "primary" if self.compact_monitor == "all" else "all"
+            ),
+        )
+        anchor_menu.add_command(
+            label=f"{'✓ ' if self.compact_monitor == 'primary' else '   '}Main Monitor Only (1M)",
+            command=lambda: self.set_display_preference("compact_monitor", "primary"),
+        )
+        monitors = self.get_monitors_work_areas()
+        if len(monitors) > 1:
+            for idx, (ml, mt, mr, mb) in enumerate(monitors):
+                mcode = str(idx)
+                anchor_menu.add_command(
+                    label=f"{'✓ ' if self.compact_monitor == mcode else '   '}Monitor {idx + 1} ({mr - ml}×{mb - mt})",
+                    command=lambda mc=mcode: self.set_display_preference("compact_monitor", mc),
+                )
+        cur_anchor = self.compact_anchor.upper() if self.compact_anchor != "off" else "OFF"
+        cur_scope = "ALL" if self.compact_monitor == "all" else (f"M{int(self.compact_monitor) + 1}" if self.compact_monitor.isdigit() else "1M")
+        menu.add_cascade(label=f"   Anchor Pojok [{cur_anchor} · {cur_scope}]", menu=anchor_menu)
+        theme_lbl = self.tr('Tema: Gelap') if self.theme == "light" else self.tr('Tema: Terang')
+        menu.add_command(label=f"   {theme_lbl}",
+                         command=lambda: self.set_display_preference("theme", "dark" if self.theme == "light" else "light"))
+        lang_lbl = "Language: EN" if self.language == "id" else "Bahasa: ID"
+        menu.add_command(label=f"   {lang_lbl}",
+                         command=lambda: self.set_display_preference("language", "en" if self.language == "id" else "id"))
+
+        menu.add_separator()
+
+        # 6. Help, Tray & Exit
+        menu.add_command(label=f"   {self.tr('Panduan (Guide / F1)')}",
+                         command=self.show_guide)
+        menu.add_command(label=f"   {self.tr('Minimalkan ke Tray')}",
+                         command=self.to_tray)
+        menu.add_command(label=f"   {self.tr('Keluar')}",
+                         command=self.quit_app)
+
+        return menu
+
+    def show_context_menu(self, event=None):
+        if not getattr(self, "compact", False):
+            return
+        if getattr(self, "tour_step", None) is not None:
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_last_context_menu_time", 0.0) < 0.2:
+            return
+        self._last_context_menu_time = now
+        menu = self.create_context_menu()
+        if not menu:
+            return
+        try:
+            x = event.x_root if event else self.root.winfo_rootx() + 20
+            y = event.y_root if event else self.root.winfo_rooty() + 20
+            menu.tk_popup(x, y)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
 
     def nav_action(self, key):
         if key == "autostart":
@@ -1022,13 +1623,24 @@ class DualNetApp:
             self.busy["autostart"] = True
             self.bg(work, self.tr('Mengubah autostart Windows...'))
             return
+        if key == "warp":
+            self.warp_enabled = not self.warp_enabled
+            save_settings(UI_STATE_PATH, warp_enabled=self.warp_enabled)
+            if "warp" in self.nav_box:
+                box, chk = self.nav_box["warp"]
+                self.cv.itemconfig(chk, state="normal" if self.warp_enabled else "hidden")
+            if self.warp_enabled:
+                msg = self.tr('WARP diaktifkan: rute Wi-Fi/Game dibungkus terowongan WARP.')
+            else:
+                msg = self.tr('WARP dinonaktifkan: rute Wi-Fi langsung direct ke adapter fisik.')
+            self.notify(msg, "info")
+            if self.tun.is_running and not self.busy["tun"]:
+                self.reload_tun("warp_toggle")
+            return
         self.flash_nav(key)
         if key == "rules":
-            try:
-                os.startfile(RULES_PATH)
-            except OSError:
-                subprocess.Popen(["notepad.exe", RULES_PATH], creationflags=0)
-            self.notify(self.tr('Rules dibuka. Simpan perubahan lalu matikan dan aktifkan lagi TUN untuk menerapkannya.'), "success")
+            open_rule_editor(self)
+            self.notify(self.tr('Rule Editor dibuka. Pilih aplikasi aktif atau ubah domain lalu klik Simpan & Terapkan.'), "success")
         elif key == "steam":
             steam = find_steam()
             if steam:
@@ -1137,6 +1749,12 @@ class DualNetApp:
 
     # ----------------------------------------------------------- tray / exit
     def _tray_image(self):
+        ico_path = resource_path(os.path.join("assets", "dualnet.ico"))
+        if os.path.exists(ico_path):
+            try:
+                return Image.open(ico_path)
+            except Exception:
+                pass
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
         d.rectangle([4, 4, 60, 60], fill=self.colors["blue"])
@@ -1160,6 +1778,8 @@ class DualNetApp:
                 menu = pystray.Menu(
                     pystray.MenuItem(lambda item: self.tr('Buka DualNet'), lambda *a: self.tray_actions.put("show"), default=True),
                     pystray.MenuItem(lambda item: self.tr('Toggle TUN Mode'), lambda *a: self.tray_actions.put("tun")),
+                    pystray.MenuItem(lambda item: f"{'✓ ' if self.warp_enabled else '   '}{self.tr('WARP Tunnel (1.1.1.1)')}", lambda *a: self.tray_actions.put("warp")),
+                    pystray.MenuItem(lambda item: self.tr('Live Monitor Koneksi'), lambda *a: self.tray_actions.put("connections")),
                     pystray.Menu.SEPARATOR,
                     pystray.MenuItem(lambda item: self.tr('Keluar'), lambda *a: self.tray_actions.put("quit")),
                 )
@@ -1195,6 +1815,10 @@ class DualNetApp:
                 self.show_window()
             elif action == "tun":
                 self.toggle("tun")
+            elif action == "warp":
+                self.nav_action("warp")
+            elif action == "connections":
+                open_live_connections(self)
             elif action == "quit":
                 self.quit_app()
                 return

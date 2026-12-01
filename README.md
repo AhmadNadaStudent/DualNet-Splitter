@@ -33,6 +33,7 @@ Downloading a game update while playing or joining a voice call can compete for 
 | Live network monitoring | Per-adapter ICMP latency, ping history, and download/upload rates from Windows interface counters. |
 | Adapter controls | Enable or disable detected physical adapters and inspect their connection state. |
 | Metric presets | Gaming prioritizes Wi-Fi; Download prioritizes Ethernet; Auto enables Windows automatic metrics. |
+| Cloudflare WARP & 1.1.1.1 support | Wrap gaming & general traffic through Cloudflare WARP while keeping downloads locked directly to high-speed physical Ethernet. Includes safe fallback to Wi-Fi Direct if WARP is disconnected. |
 | Portable hardware detection | Detects adapter types independently of their brand or display name, including renamed adapters and USB Ethernet adapters reported correctly by Windows drivers. |
 | Compact monitor | Small monitoring window with an optional always-on-top setting. |
 | Light and dark themes | Switch themes without restarting the routing service. |
@@ -42,7 +43,7 @@ Downloading a game update while playing or joining a voice call can compete for 
 
 ## Quick start
 
-1. Download `DualNet-Splitter-v1.0.0-windows-x64.zip` from [Releases](https://github.com/AhmadNadaStudent/DualNet-Splitter/releases/latest).
+1. Download `DualNet-Splitter-v1.1.0-windows-x64.zip` from [Releases](https://github.com/AhmadNadaStudent/DualNet-Splitter/releases/latest).
 2. Extract the entire ZIP into a writable folder. Keep `DualNet.exe` and `routing_rules.json` together. Python is not required for the packaged app.
 3. Connect Wi-Fi and Ethernet. Verify that each connection can reach the internet independently.
 4. Open `DualNet.exe` and approve the Windows administrator prompt. The packaged executable requests elevation for network controls.
@@ -78,14 +79,14 @@ Windows applications
         v
 DualNet TUN adapter (sing-box + Wintun)
         |
-        +-- Selected download processes ---> Ethernet
+        +-- Selected download processes ---> Ethernet (Physical LAN, direct)
         |
-        +-- Selected gaming processes ----> Wi-Fi
+        +-- Selected gaming processes ----> Wi-Fi or Cloudflare WARP (if enabled)
         |
-        +-- Other processes / default ----> Wi-Fi
+        +-- Other processes / default ----> Wi-Fi or Cloudflare WARP (if enabled)
 ```
 
-The supplied rules use Wi-Fi as the TUN default. If Ethernet is unavailable when TUN starts, download-specific Ethernet rules are omitted. Restart TUN after changing adapters or reconnecting a different network. If the selected adapter disappears during a session, existing connections can fail.
+The supplied rules use Wi-Fi (or Cloudflare WARP when enabled) as the TUN default. If Ethernet is unavailable when TUN starts, download-specific Ethernet rules are omitted. When the **WARP** toggle is enabled, DualNet automatically binds gaming and default traffic to the active `CloudflareWARP` adapter (with automatic fallback to physical Wi-Fi Direct if WARP is disconnected). Restart TUN after changing adapters or reconnecting a different network. If the selected adapter disappears during a session, existing connections can fail.
 
 Metric presets control Windows' preferred IPv4 route. Process rules in TUN mode explicitly bind their own outgoing interfaces and take precedence for those connections. Proxy mode handles TCP traffic; it is not a general UDP game proxy. The app's adapter discovery, metric controls, and proxy binding focus on IPv4; IPv6-only networks are not a validated target.
 
@@ -100,7 +101,15 @@ Use **Edit Rules** or edit `routing_rules.json` beside the executable. Entries a
     "steamservice.exe",
     "idman.exe",
     "qbittorrent.exe",
-    "EpicGamesLauncher.exe"
+    "EpicGamesLauncher.exe",
+    "parsec.exe",
+    "parsecd.exe",
+    "pservice.exe"
+  ],
+  "wifi_processes": [
+    "remoting_host.exe",
+    "remoting_network.exe",
+    "remoting_desktop.exe"
   ],
   "gaming_processes": [
     "cs2.exe",
@@ -112,7 +121,7 @@ Use **Edit Rules** or edit `routing_rules.json` beside the executable. Entries a
 }
 ```
 
-The default file includes additional example processes. Keep a process in only one list: download rules are evaluated first. A launcher and a game may run under different executable names. Routing a process routes its traffic, including its sign-in and update connections; it does not distinguish individual requests inside that process.
+The default file includes additional example processes. The `wifi_processes` list binds the Chrome Remote Desktop host to physical Wi-Fi even when WARP is active. Parsec uses Ethernet through `download_processes` and the default route if Ethernet is unavailable when TUN starts. Keep each executable in one list. Process rules are evaluated in the order Wi-Fi, downloads, then gaming. An application can run under multiple executable names. These rules route each process's traffic, including sign-in and update connections.
 
 After editing, save the file and restart TUN. If the JSON cannot be loaded, the app falls back to its built-in default rules.
 
@@ -125,7 +134,7 @@ Enable **Proxy** and configure the client application with either:
 | HTTP / HTTP CONNECT | `127.0.0.1` | `8080` |
 | SOCKS5 TCP | `127.0.0.1` | `1080` |
 
-For example, IDM exposes proxy settings in its options. Client support varies. The **Steam via LAN** shortcut passes an optional proxy flag; Steam may ignore it, so prefer TUN process rules for Steam downloads. If Ethernet cannot be bound, the legacy proxy can fall back to Windows routing; it is not a strict Ethernet-only kill switch.
+For example, IDM exposes proxy settings in its options. Client support varies. The **Steam via LAN** shortcut passes an optional proxy flag; Steam may ignore it, so prefer TUN process rules for Steam downloads. The proxy requires a usable Ethernet address and refuses outbound connections when it cannot use Ethernet.
 
 The proxy binds only to the local computer and does not change the system-wide proxy setting. Port conflicts are reported without terminating the unrelated application.
 

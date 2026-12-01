@@ -3,8 +3,7 @@ Windows helper utilities for DualNet Splitter.
 - APP_DIR: base folder that works for both source (.py) and frozen (.exe) builds.
 - hide_subprocess_windows(): forces every subprocess to spawn without a console window
   (prevents the black terminal flashing when running from a windowed .exe / pythonw).
-- icmp_ping(): silent ping through a specific source IP using the native Windows ICMP API
-  (IcmpSendEcho2Ex) - no ping.exe process is spawned at all.
+- icmp_ping(): silent ping through a specific source IP or the system route using native ICMP.
 - process_exists(): checks running processes via Toolhelp32 snapshot - no tasklist.exe.
 """
 
@@ -84,13 +83,7 @@ if os.name == "nt":
         _icmp = ctypes.WinDLL("iphlpapi.dll")
         _icmp.IcmpCreateFile.restype = wintypes.HANDLE
         _icmp.IcmpCloseHandle.argtypes = [wintypes.HANDLE]
-        _icmp.IcmpSendEcho2Ex.restype = wintypes.DWORD
-        _icmp.IcmpSendEcho2Ex.argtypes = [
-            wintypes.HANDLE,   # IcmpHandle
-            wintypes.HANDLE,   # Event
-            ctypes.c_void_p,   # ApcRoutine
-            ctypes.c_void_p,   # ApcContext
-            wintypes.ULONG,    # SourceAddress
+        echo_args = [
             wintypes.ULONG,    # DestinationAddress
             ctypes.c_void_p,   # RequestData
             wintypes.WORD,     # RequestSize
@@ -98,6 +91,17 @@ if os.name == "nt":
             ctypes.c_void_p,   # ReplyBuffer
             wintypes.DWORD,    # ReplySize
             wintypes.DWORD,    # Timeout
+        ]
+        _icmp.IcmpSendEcho.restype = wintypes.DWORD
+        _icmp.IcmpSendEcho.argtypes = [wintypes.HANDLE, *echo_args]
+        _icmp.IcmpSendEcho2Ex.restype = wintypes.DWORD
+        _icmp.IcmpSendEcho2Ex.argtypes = [
+            wintypes.HANDLE,   # IcmpHandle
+            wintypes.HANDLE,   # Event
+            ctypes.c_void_p,   # ApcRoutine
+            ctypes.c_void_p,   # ApcContext
+            wintypes.ULONG,    # SourceAddress
+            *echo_args,
         ]
     except Exception:
         _icmp = None
@@ -108,8 +112,8 @@ def _ip_to_ulong(ip: str) -> int:
 
 
 def icmp_ping(source_ip: Optional[str], target: str = "1.1.1.1", timeout_ms: int = 1000) -> Optional[float]:
-    """Sends one ICMP echo from source_ip to target. Returns RTT in ms or None."""
-    if _icmp is None or not source_ip or source_ip.startswith("169.254"):
+    """Send one echo via the system route if source_ip is None. Return RTT in ms or None."""
+    if _icmp is None or source_ip == "" or (source_ip and source_ip.startswith("169.254")):
         return None
     handle = _icmp.IcmpCreateFile()
     if not handle or handle == wintypes.HANDLE(-1).value:
@@ -119,12 +123,15 @@ def icmp_ping(source_ip: Optional[str], target: str = "1.1.1.1", timeout_ms: int
         req = ctypes.create_string_buffer(payload, len(payload))
         reply_size = ctypes.sizeof(_ICMP_ECHO_REPLY) + len(payload) + 8 + 64
         reply = ctypes.create_string_buffer(reply_size)
-        n = _icmp.IcmpSendEcho2Ex(
-            handle, None, None, None,
-            _ip_to_ulong(source_ip), _ip_to_ulong(target),
+        args = (
+            _ip_to_ulong(target),
             ctypes.cast(req, ctypes.c_void_p), len(payload), None,
             ctypes.cast(reply, ctypes.c_void_p), reply_size, timeout_ms,
         )
+        if source_ip is None:
+            n = _icmp.IcmpSendEcho(handle, *args)
+        else:
+            n = _icmp.IcmpSendEcho2Ex(handle, None, None, None, _ip_to_ulong(source_ip), *args)
         if n == 0:
             return None
         echo = _ICMP_ECHO_REPLY.from_buffer_copy(reply)
@@ -176,3 +183,40 @@ def process_exists(exe_name: str) -> bool:
         return False
     finally:
         k32.CloseHandle(snap)
+
+
+_SYSTEM_PROCESS_EXCLUSIONS = frozenset({
+    "system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "services.exe",
+    "lsass.exe", "svchost.exe", "fontdrvhost.exe", "dwm.exe", "conhost.exe",
+    "sihost.exe", "taskhostw.exe", "ctfmon.exe", "runtimebroker.exe",
+    "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe",
+    "textinputhost.exe", "dllhost.exe", "wmiprvse.exe", "spoolsv.exe",
+    "audiodg.exe", "memory compression", "idle", "system idle process",
+    "sing-box.exe", "dualnet.exe",
+})
+
+
+def list_running_processes(include_system: bool = False) -> list:
+    """Returns sorted unique running .exe names via Toolhelp32 (no subprocess)."""
+    if os.name != "nt":
+        return []
+    k32 = ctypes.windll.kernel32
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return []
+    seen = {}
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            name = (entry.szExeFile or "").strip()
+            low = name.lower()
+            if name and low.endswith(".exe"):
+                if include_system or low not in _SYSTEM_PROCESS_EXCLUSIONS:
+                    seen.setdefault(low, name)
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return sorted(seen.values(), key=str.lower)

@@ -19,7 +19,7 @@ except ImportError:
     HAS_MSVCRT = False
 
 from colorama import init, Fore, Back, Style
-from engine.network import find_primary_adapters, measure_ping, measure_both_pings, run_powershell, generate_metric_ps_script, run_network_command
+from engine.network import find_primary_adapters, scan_all_adapters, measure_ping, measure_both_pings, run_powershell, generate_metric_ps_script, run_network_command
 from engine.proxy import DualNetProxy
 from engine.apps import find_steam
 from engine.tun_manager import TUNManager, is_admin, RULES_PATH
@@ -31,6 +31,8 @@ class DualNetApp:
     def __init__(self):
         self.wifi_adapter = None
         self.eth_adapter = None
+        self.warp_adapter = None
+        self.warp_enabled = False
         self.wifi_ping = None
         self.eth_ping = None
         self.proxy = None
@@ -43,13 +45,18 @@ class DualNetApp:
         self._needs_clear = True
 
     def refresh_adapters(self):
-        self.wifi_adapter, self.eth_adapter = find_primary_adapters()
+        self.wifi_adapter, self.eth_adapter, self.warp_adapter = scan_all_adapters()
 
     def get_ethernet_ip(self) -> Optional[str]:
         if self.eth_adapter and self.eth_adapter.get("ip"):
             ip = self.eth_adapter["ip"]
             if not ip.startswith("169.254") and not ip.startswith("127."):
                 return ip
+        return None
+
+    def get_warp_alias(self) -> Optional[str]:
+        if self.warp_adapter and self.warp_adapter.get("state") == "Up":
+            return self.warp_adapter.get("alias", "CloudflareWARP")
         return None
 
     def start_tun(self):
@@ -60,10 +67,23 @@ class DualNetApp:
             return
 
         wifi_alias = self.wifi_adapter.get("alias", "Wi-Fi")
-        eth_alias = self.eth_adapter.get("alias", "Ethernet") if self.eth_adapter else None
+        eth_alias = self.eth_adapter.get("alias", "Ethernet") if self.get_ethernet_ip() else None
+        warp_alias = self.get_warp_alias() if self.warp_enabled else None
 
-        success, msg = self.tun.start(wifi_alias, eth_alias)
+        success, msg = self.tun.start(wifi_alias, eth_alias, warp_enabled=self.warp_enabled, warp_alias=warp_alias)
         self.status_message = msg
+
+    def toggle_warp(self):
+        self.warp_enabled = not self.warp_enabled
+        if self.tun.is_running:
+            self.refresh_adapters()
+            wifi_alias = self.wifi_adapter.get("alias", "Wi-Fi") if self.wifi_adapter else "Wi-Fi"
+            eth_alias = self.eth_adapter.get("alias") if self.get_ethernet_ip() else None
+            warp_alias = self.get_warp_alias() if self.warp_enabled else None
+            _, msg = self.tun.restart(wifi_alias, eth_alias, warp_enabled=self.warp_enabled, warp_alias=warp_alias)
+            self.status_message = f"WARP {'ON' if self.warp_enabled else 'OFF'} — {msg}"
+        else:
+            self.status_message = f"WARP Tunnel {'diaktifkan' if self.warp_enabled else 'dinonaktifkan'} (berlaku saat TUN aktif)."
 
     def stop_tun(self):
         """Stops Zero-Config TUN Virtual Adapter."""
@@ -260,6 +280,8 @@ class DualNetApp:
         lines.append(f"Pesan: {Fore.WHITE}{self.status_message}")
         lines.append(f"{Fore.CYAN}--------------------------------------------------------------------------")
         lines.append(f"{Fore.GREEN}{Style.BRIGHT}[t]{Style.RESET_ALL} Toggle Virtual Adapter (TUN Mode - Zero Config) {Fore.GREEN}[⭐ REKOMENDASI]")
+        warp_tag = f"{Fore.GREEN}ON" if self.warp_enabled else f"{Fore.DIM}OFF"
+        lines.append(f"{Fore.YELLOW}[w]{Style.RESET_ALL} Toggle WARP Tunnel (1.1.1.1) [{warp_tag}{Style.RESET_ALL}]")
         lines.append(f"{Fore.YELLOW}[a]{Style.RESET_ALL} Toggle Autostart Windows (Jalankan Otomatis saat PC Nyala)")
         lines.append(f"{Fore.YELLOW}[p]{Style.RESET_ALL} Toggle Local Proxy Engine (Port 8080 & 1080)")
         lines.append(f"{Fore.YELLOW}[e]{Style.RESET_ALL} Edit Aturan Aplikasi Game & Download (routing_rules.json)")
@@ -370,6 +392,9 @@ class DualNetApp:
 
                 if choice == "t":
                     self.toggle_tun()
+                    time.sleep(1)
+                elif choice == "w":
+                    self.toggle_warp()
                     time.sleep(1)
                 elif choice == "a":
                     if is_autostart_installed():

@@ -37,11 +37,18 @@ def load_settings(path):
 
 def display_settings(path):
     state = load_settings(path)
+    anchor = str(state.get("compact_anchor") or "off").lower()
+    monitor = str(state.get("compact_monitor") or "primary").lower()
+    if monitor not in ("primary", "all") and not monitor.isdigit():
+        monitor = "primary"
     return {
         "theme": state.get("theme") if state.get("theme") in ("light", "dark") else "light",
         "language": state.get("language") if state.get("language") in ("id", "en") else "id",
         "compact": state.get("compact") is True,
         "compact_topmost": state.get("compact_topmost") is True,
+        "compact_anchor": anchor if anchor in ("off", "lt", "rt", "lb", "rb") else "off",
+        "compact_monitor": monitor,
+        "warp_enabled": state.get("warp_enabled") is True,
     }
 
 

@@ -5,6 +5,7 @@ Utilizes Sing-box core and Wintun driver to route traffic seamlessly per-process
 
 import os
 import sys
+import re
 import json
 import time
 import ctypes
@@ -17,7 +18,7 @@ import platform
 import struct
 from typing import Optional, Dict, Any, Tuple, List
 
-from engine.winutil import APP_DIR, process_exists
+from engine.winutil import APP_DIR
 
 BIN_DIR = os.path.join(APP_DIR, "engine", "bin")
 SING_BOX_EXE = os.path.join(BIN_DIR, "sing-box.exe")
@@ -25,6 +26,8 @@ WINTUN_DLL = os.path.join(BIN_DIR, "wintun.dll")
 CONFIG_PATH = os.path.join(BIN_DIR, "tun_config.json")
 LOG_PATH = os.path.join(BIN_DIR, "sing-box.log")
 RULES_PATH = os.path.join(APP_DIR, "routing_rules.json")
+CLASH_API_ADDR = "127.0.0.1:19090"
+MAX_LOG_BYTES = 5 * 1024 * 1024  # 5 MB safety cap
 
 DEFAULT_RULES = {
     "description": "DualNet Smart Process Routing Rules (TUN Virtual Adapter)",
@@ -50,7 +53,15 @@ DEFAULT_RULES = {
         "GamingServices.exe",
         "aria2c.exe",
         "wget.exe",
+        "parsec.exe",
+        "parsecd.exe",
+        "pservice.exe",
         "curl.exe"
+    ],
+    "wifi_processes": [
+        "remoting_host.exe",
+        "remoting_network.exe",
+        "remoting_desktop.exe"
     ],
     "gaming_processes": [
         "cs2.exe",
@@ -68,9 +79,15 @@ DEFAULT_RULES = {
         "Overwatch.exe",
         "FortniteClient-Win64-Shipping.exe",
         "RobloxPlayerBeta.exe",
+        "GTA5.exe",
+        "GTA5_BE.exe",
+        "GTA5_Enhanced.exe",
+        "GTA5_Enhanced_BE.exe",
         "Discord.exe",
         "ts3client_win64.exe"
     ],
+    "download_domains": [],
+    "wifi_domains": [],
     "default_outbound": "wifi"
 }
 
@@ -174,30 +191,43 @@ def save_rules(rules: Dict[str, Any]):
     except Exception:
         pass
 
-def is_singbox_running() -> bool:
-    """Checks whether sing-box process is actively running in the OS (no tasklist.exe spawn)."""
-    try:
-        return process_exists("sing-box.exe")
-    except Exception:
-        return False
-
 class TUNManager:
     def __init__(self):
         self.process: Optional[subprocess.Popen] = None
-        self.is_running = is_singbox_running()
+        self.is_running = False
         self.rules = load_rules()
         self.last_error = ""
+        self.active_signature: Optional[Tuple[Any, ...]] = None
+        self._prev_conn_bytes: Dict[str, int] = {}
+        self._prev_conn_time: float = 0.0
 
     def reload_rules(self):
         self.rules = load_rules()
 
-    def generate_config(self, wifi_alias: str, eth_alias: Optional[str]) -> Dict[str, Any]:
-        """Generates sing-box JSON configuration for transparent TUN process routing."""
-        self.reload_rules()
-        down_procs = self.rules.get("download_processes", [])
-        game_procs = self.rules.get("gaming_processes", [])
+    @staticmethod
+    def _clean_list(items: Any) -> List[str]:
+        if not isinstance(items, list):
+            return []
+        return [str(x).strip() for x in items if str(x).strip()]
 
-        # Inbound TUN configuration
+    def generate_config(
+        self,
+        wifi_alias: str,
+        eth_alias: Optional[str],
+        warp_enabled: bool = False,
+        warp_alias: Optional[str] = None,
+        default_outbound_override: Optional[str] = None,
+        debug_log: bool = False,
+    ) -> Dict[str, Any]:
+        """Generates sing-box JSON configuration for transparent TUN process & domain routing."""
+        self.reload_rules()
+        down_procs = self._clean_list(self.rules.get("download_processes", []))
+        game_procs = self._clean_list(self.rules.get("gaming_processes", []))
+        wifi_procs = self._clean_list(self.rules.get("wifi_processes", []))
+        down_domains = self._clean_list(self.rules.get("download_domains", []))
+        wifi_domains = self._clean_list(self.rules.get("wifi_domains", []))
+
+        # Inbound TUN configuration (exclude local/private LAN subnets from TUN route)
         inbounds = [
             {
                 "type": "tun",
@@ -206,18 +236,37 @@ class TUNManager:
                 "address": ["172.19.0.1/30"],
                 "auto_route": True,
                 "strict_route": False,
+                "route_exclude_address": [
+                    "10.0.0.0/8",
+                    "192.168.0.0/16",
+                    "169.254.0.0/16",
+                    "fc00::/7"
+                ],
                 "stack": "mixed"
             }
         ]
+
+        # Primary outbound interface:
+        # If WARP is enabled and active, bind to Cloudflare WARP adapter; otherwise fallback to Wi-Fi.
+        primary_outbound_if = warp_alias if (warp_enabled and warp_alias) else wifi_alias
 
         # Outbounds
         outbounds = [
             {
                 "type": "direct",
                 "tag": "wifi_out",
-                "bind_interface": wifi_alias
+                "bind_interface": primary_outbound_if
             }
         ]
+
+        wifi_process_outbound = "wifi_out"
+        if wifi_procs and primary_outbound_if != wifi_alias:
+            wifi_process_outbound = "wifi_direct_out"
+            outbounds.append({
+                "type": "direct",
+                "tag": wifi_process_outbound,
+                "bind_interface": wifi_alias
+            })
 
         if eth_alias:
             outbounds.append({
@@ -226,20 +275,40 @@ class TUNManager:
                 "bind_interface": eth_alias
             })
 
-        # Routing rules
-        route_rules = [
+        # Determine final/default outbound from override or routing_rules.json
+        desired_default = (default_outbound_override or self.rules.get("default_outbound") or "wifi").strip().lower()
+        final_outbound = "lan_out" if (desired_default in ("lan", "ethernet", "lan_out") and eth_alias) else "wifi_out"
+
+        # Routing rules: sniff first -> hijack DNS -> process & domain rules
+        route_rules: List[Dict[str, Any]] = [
             {
-                "action": "route",
+                "action": "sniff"
+            },
+            {
                 "protocol": "dns",
-                "outbound": "wifi_out"
+                "action": "hijack-dns"
             }
         ]
 
-        # If Ethernet is available, route download processes to LAN
+        if wifi_procs:
+            route_rules.append({
+                "action": "route",
+                "process_name": wifi_procs,
+                "outbound": wifi_process_outbound
+            })
+
+        # If Ethernet is available, route download processes & domains to LAN
         if eth_alias and down_procs:
             route_rules.append({
                 "action": "route",
                 "process_name": down_procs,
+                "outbound": "lan_out"
+            })
+
+        if eth_alias and down_domains:
+            route_rules.append({
+                "action": "route",
+                "domain_suffix": down_domains,
                 "outbound": "lan_out"
             })
 
@@ -250,9 +319,16 @@ class TUNManager:
                 "outbound": "wifi_out"
             })
 
+        if wifi_domains:
+            route_rules.append({
+                "action": "route",
+                "domain_suffix": wifi_domains,
+                "outbound": "wifi_out"
+            })
+
         cfg = {
             "log": {
-                "level": "info",
+                "level": "info" if debug_log else "warn",
                 "timestamp": True
             },
             "dns": {
@@ -269,13 +345,103 @@ class TUNManager:
             "outbounds": outbounds,
             "route": {
                 "rules": route_rules,
-                "final": "wifi_out",
+                "final": final_outbound,
                 "auto_detect_interface": True
+            },
+            "experimental": {
+                "clash_api": {
+                    "external_controller": CLASH_API_ADDR
+                }
             }
         }
         return cfg
 
-    def start(self, wifi_alias: str, eth_alias: Optional[str]) -> Tuple[bool, str]:
+    def get_active_connections(self, timeout: float = 1.0) -> List[Dict[str, Any]]:
+        """Fetches live per-process connections from sing-box Clash API (localhost only)."""
+        if not self.is_running:
+            return []
+        try:
+            req = urllib.request.Request(f"http://{CLASH_API_ADDR}/connections")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            conns = data.get("connections") or []
+            result = []
+            for c in conns:
+                meta = c.get("metadata") or {}
+                proc = meta.get("processPath") or meta.get("process") or ""
+                proc_name = os.path.basename(proc) if proc else "unknown"
+                host = meta.get("host") or meta.get("destinationIP") or ""
+                port = meta.get("destinationPort") or ""
+                chains = c.get("chains") or []
+                outbound = chains[0] if chains else "direct"
+                result.append({
+                    "id": str(c.get("id") or ""),
+                    "process": proc_name,
+                    "host": f"{host}:{port}" if port else host,
+                    "network": (meta.get("network") or "").upper(),
+                    "outbound": outbound,
+                    "download": int(c.get("download") or 0),
+                    "upload": int(c.get("upload") or 0),
+                })
+            return result
+        except Exception:
+            return []
+
+    def sample_top_apps(self, timeout: float = 0.6) -> Dict[str, Optional[Tuple[str, float]]]:
+        """Returns {'wifi': (exe, bytes_per_sec) | None, 'lan': (exe, bytes_per_sec) | None}."""
+        empty: Dict[str, Optional[Tuple[str, float]]] = {"wifi": None, "lan": None}
+        if not self.is_running:
+            self._prev_conn_bytes.clear()
+            self._prev_conn_time = 0.0
+            return empty
+
+        conns = self.get_active_connections(timeout=timeout)
+        now = time.monotonic()
+        prev_time = self._prev_conn_time
+        elapsed = (now - prev_time) if prev_time > 0 else 0.0
+        current_totals: Dict[str, int] = {}
+        rates: Dict[str, Dict[str, float]] = {"wifi": {}, "lan": {}}
+
+        for c in conns:
+            cid = c.get("id") or f"{c['process']}|{c['host']}|{c['outbound']}"
+            total = c["download"] + c["upload"]
+            current_totals[cid] = total
+
+            outbound = c["outbound"]
+            if outbound == "lan_out":
+                bucket = "lan"
+            elif outbound in ("wifi_out", "wifi_direct_out"):
+                bucket = "wifi"
+            else:
+                continue
+
+            if elapsed > 0.05:
+                prev_val = self._prev_conn_bytes.get(cid)
+                delta = (total - prev_val) if prev_val is not None else total
+                if delta > 0:
+                    proc = c["process"] or "unknown"
+                    rates[bucket][proc] = rates[bucket].get(proc, 0.0) + (delta / elapsed)
+
+        self._prev_conn_bytes = current_totals
+        self._prev_conn_time = now
+
+        top: Dict[str, Optional[Tuple[str, float]]] = {"wifi": None, "lan": None}
+        for bucket in ("wifi", "lan"):
+            if rates[bucket]:
+                best_proc, best_rate = max(rates[bucket].items(), key=lambda kv: kv[1])
+                if best_rate >= 100.0:
+                    top[bucket] = (best_proc, best_rate)
+        return top
+
+    def start(
+        self,
+        wifi_alias: str,
+        eth_alias: Optional[str],
+        warp_enabled: bool = False,
+        warp_alias: Optional[str] = None,
+        default_outbound_override: Optional[str] = None,
+        debug_log: bool = False,
+    ) -> Tuple[bool, str]:
         """Starts the TUN Virtual Adapter."""
         if self.is_running and self.process and self.process.poll() is None:
             return True, "Virtual Adapter (TUN) sudah berjalan."
@@ -286,7 +452,14 @@ class TUNManager:
         if not ensure_binaries():
             return False, "File sing-box.exe atau wintun.dll belum tersedia di engine/bin/."
 
-        cfg = self.generate_config(wifi_alias, eth_alias)
+        cfg = self.generate_config(
+            wifi_alias,
+            eth_alias,
+            warp_enabled=warp_enabled,
+            warp_alias=warp_alias,
+            default_outbound_override=default_outbound_override,
+            debug_log=debug_log,
+        )
         try:
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
                 json.dump(cfg, f, indent=2)
@@ -305,7 +478,7 @@ class TUNManager:
             self.last_error = err
             return False, f"Validasi config TUN gagal: {err}"
 
-        # Spawn sing-box in background
+        # Spawn sing-box in background (always truncate log on start to prevent unbounded growth)
         try:
             log_file = open(LOG_PATH, "w", encoding="utf-8")
             creation_flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
@@ -322,23 +495,32 @@ class TUNManager:
             # Wait briefly to ensure it initializes properly
             time.sleep(1.5)
             if self.process.poll() is not None:
-                log_file.close()
                 with open(LOG_PATH, "r", encoding="utf-8", errors="ignore") as f:
-                    log_content = f.read().strip()
+                    log_content = re.sub(r"\x1b\[[0-9;]*m", "", f.read()).strip()
                 self.is_running = False
+                self.active_signature = None
                 self.last_error = log_content
                 return False, f"Virtual Adapter gagal start: {log_content[-200:] if len(log_content) > 200 else log_content}"
 
             self.is_running = True
+            self.active_signature = (
+                wifi_alias,
+                eth_alias,
+                bool(warp_enabled),
+                warp_alias if warp_enabled else None,
+                default_outbound_override,
+            )
             return True, "Virtual Adapter (TUN) BERHASIL aktif! Mode Zero-Config berjalan."
         except Exception as e:
             self.is_running = False
+            self.active_signature = None
             self.last_error = str(e)
             return False, f"Error saat memulai TUN: {e}"
 
     def stop(self) -> Tuple[bool, str]:
-        """Stops the TUN Virtual Adapter cleanly."""
+        """Stops the TUN Virtual Adapter cleanly without touching unrelated processes."""
         self.is_running = False
+        self.active_signature = None
         if self.process:
             try:
                 self.process.terminate()
@@ -351,6 +533,26 @@ class TUNManager:
             self.process = None
 
         return True, "Virtual Adapter (TUN) telah dinonaktifkan."
+
+    def restart(
+        self,
+        wifi_alias: str,
+        eth_alias: Optional[str],
+        warp_enabled: bool = False,
+        warp_alias: Optional[str] = None,
+        default_outbound_override: Optional[str] = None,
+        debug_log: bool = False,
+    ) -> Tuple[bool, str]:
+        """Restarts the TUN Virtual Adapter cleanly with new settings."""
+        self.stop()
+        return self.start(
+            wifi_alias,
+            eth_alias,
+            warp_enabled=warp_enabled,
+            warp_alias=warp_alias,
+            default_outbound_override=default_outbound_override,
+            debug_log=debug_log,
+        )
 
     def check_health(self) -> bool:
         """Verifies if the TUN background process is still active."""
